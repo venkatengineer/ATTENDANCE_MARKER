@@ -1,10 +1,12 @@
-from flask import Flask, render_template, request, jsonify
+from flask import Flask, render_template, request, jsonify, send_file
 import sqlite3
 from datetime import date
+import csv
+import io
 
 app = Flask(__name__)
-
 DB_NAME = "attendance.db"
+
 
 # ---------- DATABASE SETUP ----------
 def init_db():
@@ -32,6 +34,22 @@ def init_db():
     conn.close()
 
 
+# ---------- REMOVE DUPLICATES ----------
+def remove_duplicates():
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("""
+        DELETE FROM attendance
+        WHERE id NOT IN (
+            SELECT MIN(id)
+            FROM attendance
+            GROUP BY regno, date
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
 # ---------- ROUTES ----------
 @app.route('/')
 def home():
@@ -42,9 +60,9 @@ def home():
 def mark_attendance():
     try:
         data = request.json
-        print("Received JSON:", data)   # 👈 add this to check data received
+        print("Received JSON:", data)
 
-        regno = data.get('regno')
+        regno = data.get('regno') or data.get('register_no')
         name = data.get('name')
         designation = data.get('designation')
         dept = data.get('department')
@@ -56,7 +74,6 @@ def mark_attendance():
         conn = sqlite3.connect(DB_NAME)
         cur = conn.cursor()
 
-        # Add member if not exists
         cur.execute("""
             INSERT OR IGNORE INTO members (regno, name, designation, department, year)
             VALUES (?, ?, ?, ?, ?)
@@ -64,7 +81,6 @@ def mark_attendance():
 
         today = str(date.today())
 
-        # Check if already marked
         cur.execute("SELECT * FROM attendance WHERE regno = ? AND date = ?", (regno, today))
         already = cur.fetchone()
 
@@ -83,29 +99,44 @@ def mark_attendance():
         return jsonify({"message": "Server error occurred"}), 500
 
 
+@app.route('/export_attendance_by_date', methods=['GET'])
+def export_attendance_by_date():
+    """Exports attendance for a specific date."""
+    target_date = request.args.get('date')  # Get ?date=YYYY-MM-DD from query
 
-@app.route('/check_attendance', methods=['GET'])
-def check_attendance():
-    """Return attendance grouped by date"""
+    if not target_date:
+        return jsonify({"message": "Please provide a date (YYYY-MM-DD)"}), 400
+
+    remove_duplicates()
+
     conn = sqlite3.connect(DB_NAME)
     cur = conn.cursor()
     cur.execute("""
-        SELECT members.name, members.regno, attendance.date
+        SELECT members.regno, members.name, members.designation, members.department, members.year, attendance.date
         FROM attendance
         JOIN members ON attendance.regno = members.regno
-        ORDER BY attendance.date DESC
-    """)
+        WHERE attendance.date = ?
+        ORDER BY members.name ASC
+    """, (target_date,))
     rows = cur.fetchall()
     conn.close()
 
-    # Group by date
-    attendance_data = {}
-    for name, regno, day in rows:
-        if day not in attendance_data:
-            attendance_data[day] = []
-        attendance_data[day].append({"name": name, "regno": regno})
+    if not rows:
+        return jsonify({"message": f"No attendance records found for {target_date}"}), 404
 
-    return jsonify(attendance_data)
+    # Create CSV
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["Reg No", "Name", "Designation", "Department", "Year", "Date"])
+    writer.writerows(rows)
+    output.seek(0)
+
+    return send_file(
+        io.BytesIO(output.getvalue().encode()),
+        mimetype="text/csv",
+        as_attachment=True,
+        download_name=f"attendance_{target_date}.csv"
+    )
 
 
 if __name__ == '__main__':
